@@ -6,7 +6,7 @@ import (
 	"log"
 	"time"
 
-	"github.com/enbility/zeroconf/v3"
+	"github.com/evcc-io/zeroconf/v3"
 )
 
 var (

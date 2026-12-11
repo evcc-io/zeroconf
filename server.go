@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/enbility/zeroconf/v3/api"
+	"github.com/evcc-io/zeroconf/v3/api"
 	"github.com/miekg/dns"
 )
 

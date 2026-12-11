@@ -3,7 +3,7 @@ package zeroconf
 import (
 	"net"
 
-	"github.com/enbility/zeroconf/v3/api"
+	"github.com/evcc-io/zeroconf/v3/api"
 )
 
 // defaultInterfaceProvider is the production implementation of api.InterfaceProvider.

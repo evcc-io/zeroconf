@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/enbility/zeroconf/v3/api"
-	"github.com/enbility/zeroconf/v3/mocks"
+	"github.com/evcc-io/zeroconf/v3/api"
+	"github.com/evcc-io/zeroconf/v3/mocks"
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/mock"
 )

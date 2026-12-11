@@ -1,4 +1,4 @@
-module github.com/enbility/zeroconf/v3
+module github.com/evcc-io/zeroconf/v3
 
 go 1.22.0
 
