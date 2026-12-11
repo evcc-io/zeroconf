@@ -1,5 +1,11 @@
 ZeroConf: Service Discovery with mDNS
 =====================================
+
+> [!NOTE]
+> This is the [evcc-io](https://github.com/evcc-io) fork of [enbility/zeroconf](https://github.com/enbility/zeroconf). It is meant as a permanent replacement for the enbility library and is maintained by evcc-io for quicker development, bug fixes and more features. Use `go get github.com/evcc-io/zeroconf/v3` to add it to your project.
+>
+> Many thanks to [enbility](https://github.com/enbility) for creating the original library.
+
 ZeroConf is a pure Golang library that employs Multicast DNS-SD for
 
 * browsing and resolving services in your network
@@ -15,14 +21,13 @@ Though it does not support all requirements yet, the aim is to provide a complia
 By now, it should be compatible to [Avahi](http://avahi.org/) (tested) and Apple's Bonjour (untested).
 Target environments: private LAN/Wifi, small or isolated networks.
 
-[![GoDoc](https://godoc.org/github.com/enbility/zeroconf?status.svg)](https://godoc.org/github.com/enbility/zeroconf)
-[![Go Report Card](https://goreportcard.com/badge/github.com/enbility/zeroconf)](https://goreportcard.com/report/github.com/enbility/zeroconf)
-[![Tests](https://github.com/enbility/zeroconf/actions/workflows/go-test.yml/badge.svg)](https://github.com/enbility/zeroconf/actions/workflows/go-test.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/evcc-io/zeroconf/v3.svg)](https://pkg.go.dev/github.com/evcc-io/zeroconf/v3)
+[![Go Report Card](https://goreportcard.com/badge/github.com/evcc-io/zeroconf/v3)](https://goreportcard.com/report/github.com/evcc-io/zeroconf/v3)
 
 ## Install
 Nothing is as easy as that:
 ```bash
-$ go get -u github.com/enbility/zeroconf/v3
+$ go get -u github.com/evcc-io/zeroconf/v3
 ```
 
 ## Browse for services in your local network
@@ -54,7 +59,7 @@ if err != nil {
 ```
 A subtype may added to service name to narrow the set of results. E.g. to browse `_workstation._tcp` with subtype `_windows`, use`_workstation._tcp,_windows`.
 
-See https://github.com/enbility/zeroconf/blob/master/examples/resolv/client.go.
+See https://github.com/evcc-io/zeroconf/blob/rollup/examples/resolv/client.go.
 
 ## Lookup a specific service instance
 
@@ -101,7 +106,7 @@ log.Println("Shutting down.")
 ```
 Multiple subtypes may be added to service name, separated by commas. E.g `_workstation._tcp,_windows` has subtype `_windows`.
 
-See https://github.com/enbility/zeroconf/blob/master/examples/register/server.go.
+See https://github.com/evcc-io/zeroconf/blob/rollup/examples/register/server.go.
 
 ## Testing Support (v3)
 
