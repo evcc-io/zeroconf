@@ -22,7 +22,6 @@ By now, it should be compatible to [Avahi](http://avahi.org/) (tested) and Apple
 Target environments: private LAN/Wifi, small or isolated networks.
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/evcc-io/zeroconf/v3.svg)](https://pkg.go.dev/github.com/evcc-io/zeroconf/v3)
-[![Go Report Card](https://goreportcard.com/badge/github.com/evcc-io/zeroconf/v3)](https://goreportcard.com/report/github.com/evcc-io/zeroconf/v3)
 
 ## Install
 Nothing is as easy as that:
