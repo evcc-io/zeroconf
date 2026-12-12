@@ -40,7 +40,7 @@ func (s *ServiceRecord) ServiceTypeName() string {
 // setInstance sets the instance name and the cached service instance name.
 func (s *ServiceRecord) setInstance(instance string) {
 	s.Instance = instance
-	s.serviceInstanceName = fmt.Sprintf("%s.%s", trimDot(instance), s.ServiceName())
+	s.serviceInstanceName = fmt.Sprintf("%s.%s", escapeLabel(instance), s.ServiceName())
 }
 
 // newServiceRecord constructs a ServiceRecord.

@@ -407,7 +407,18 @@ func (s *Server) handleQuery(query *dns.Msg, ifIndex int, from net.Addr) error {
 			continue
 		}
 
-		if isUnicastQuestion(q) {
+		if isLegacyUnicast(from) {
+			if !isOnLink(from, ifIndex) {
+				continue
+			}
+			toLegacyUnicastResponse(&resp, q)
+			if e := s.unicastResponse(&resp, ifIndex, from); e != nil {
+				err = e
+			}
+		} else if isUnicastQuestion(q) {
+			if !isOnLink(from, ifIndex) {
+				continue
+			}
 			// Send unicast
 			if e := s.unicastResponse(&resp, ifIndex, from); e != nil {
 				err = e
@@ -470,6 +481,16 @@ func (s *Server) handleQuestion(q dns.Question, resp *dns.Msg, query *dns.Msg, i
 
 	case s.service.ServiceInstanceName():
 		s.composeLookupAnswers(resp, s.ttl, ifIndex, false)
+
+	case s.service.HostName:
+		// RFC 6762 6.2: the other address type goes into the additional section
+		for _, rr := range s.appendAddrs(nil, s.ttl, ifIndex, false) {
+			if q.Qtype == dns.TypeANY || q.Qtype == rr.Header().Rrtype {
+				resp.Answer = append(resp.Answer, rr)
+			} else if q.Qtype == dns.TypeA || q.Qtype == dns.TypeAAAA {
+				resp.Extra = append(resp.Extra, rr)
+			}
+		}
 	default:
 		// handle matching subtype query
 		for _, subtype := range s.service.Subtypes {
@@ -929,6 +950,53 @@ func (s *Server) multicastResponse(msg *dns.Msg, ifIndex int) error {
 	}
 
 	return nil
+}
+
+// RFC6762 6.7: a query from a source port other than 5353 comes from a legacy resolver.
+func isLegacyUnicast(from net.Addr) bool {
+	addr, ok := from.(*net.UDPAddr)
+	return ok && addr.Port != ipv4Addr.Port
+}
+
+// isOnLink reports whether from is an IPv6 link-local address or lies in a subnet of
+// interface ifIndex. RFC6762 11 requires dropping unicast-answered queries from elsewhere.
+func isOnLink(from net.Addr, ifIndex int) bool {
+	addr, ok := from.(*net.UDPAddr)
+	if !ok {
+		return false
+	}
+	if addr.IP.To4() == nil && addr.IP.IsLinkLocalUnicast() {
+		return true
+	}
+	iface, err := net.InterfaceByIndex(ifIndex)
+	if err != nil {
+		return false
+	}
+	addrs, err := iface.Addrs()
+	if err != nil {
+		return false
+	}
+	return inSubnet(addr.IP, addrs)
+}
+
+func inSubnet(ip net.IP, addrs []net.Addr) bool {
+	for _, a := range addrs {
+		if ipnet, ok := a.(*net.IPNet); ok && ipnet.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// toLegacyUnicastResponse turns resp into a conventional unicast DNS response (RFC6762 6.7):
+// it repeats the question, clears the cache-flush bit and caps TTLs at 10 seconds.
+func toLegacyUnicastResponse(resp *dns.Msg, q dns.Question) {
+	resp.Question = []dns.Question{q}
+	for _, rr := range append(resp.Answer, resp.Extra...) {
+		hdr := rr.Header()
+		hdr.Class &^= qClassCacheFlush
+		hdr.Ttl = min(hdr.Ttl, 10)
+	}
 }
 
 func isUnicastQuestion(q dns.Question) bool {
