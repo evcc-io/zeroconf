@@ -1020,7 +1020,8 @@ func TestServer_HandleQuery_LegacyUnicast(t *testing.T) {
 			return len(b), nil
 		}).Once()
 
-	s := testServer(mockIPv4, nil, []net.Interface{{Index: 1, Name: "eth0"}})
+	lo := loopbackInterface(t)
+	s := testServer(mockIPv4, nil, []net.Interface{lo})
 	s.service = newServiceEntry("myservice", "_http._tcp", "local")
 	s.service.Port = 8080
 	s.service.HostName = "myhost.local."
@@ -1028,9 +1029,9 @@ func TestServer_HandleQuery_LegacyUnicast(t *testing.T) {
 
 	query := new(dns.Msg)
 	query.SetQuestion(s.service.ServiceInstanceName(), dns.TypeANY)
-	from := &net.UDPAddr{IP: net.ParseIP("192.168.1.50"), Port: 54321}
+	from := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54321}
 
-	if err := s.handleQuery(query, 1, from); err != nil {
+	if err := s.handleQuery(query, lo.Index, from); err != nil {
 		t.Fatalf("handleQuery failed: %v", err)
 	}
 
@@ -1052,5 +1053,46 @@ func TestServer_HandleQuery_LegacyUnicast(t *testing.T) {
 		if hdr := rr.Header(); hdr.Ttl > 10 || hdr.Class&qClassCacheFlush != 0 {
 			t.Errorf("record %v: want TTL <= 10 and no cache-flush bit", rr)
 		}
+	}
+}
+
+// loopbackInterface returns the loopback interface, whose 127.0.0.0/8 subnet makes 127.0.0.1 on-link.
+func loopbackInterface(t *testing.T) net.Interface {
+	t.Helper()
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagLoopback != 0 {
+			return iface
+		}
+	}
+	t.Skip("no loopback interface")
+	return net.Interface{}
+}
+
+func TestInSubnet(t *testing.T) {
+	_, lan, _ := net.ParseCIDR("192.168.1.10/24")
+	_, ula, _ := net.ParseCIDR("fd00::1/64")
+	addrs := []net.Addr{lan, ula}
+
+	for ip, want := range map[string]bool{
+		"192.168.1.50": true,
+		"192.168.2.50": false,
+		"8.8.8.8":      false,
+		"fd00::2":      true,
+		"fd01::2":      false,
+	} {
+		if got := inSubnet(net.ParseIP(ip), addrs); got != want {
+			t.Errorf("inSubnet(%s) = %v, want %v", ip, got, want)
+		}
+	}
+
+	if !isOnLink(&net.UDPAddr{IP: net.ParseIP("fe80::1"), Port: 54321}, 0) {
+		t.Error("IPv6 link-local source must be on-link")
+	}
+	if isOnLink(&net.UDPAddr{IP: net.ParseIP("192.168.1.50"), Port: 54321}, 0) {
+		t.Error("source on unknown interface must not be on-link")
 	}
 }
