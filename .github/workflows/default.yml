@@ -55,6 +55,11 @@ jobs:
       - name: Test
         run: go test -race -v ./...
 
+      - name: Fuzz
+        run: |
+          go test -run='^$' -fuzz='^FuzzServerParsePacket$' -fuzztime=30s .
+          go test -run='^$' -fuzz='^FuzzClientParseEntries$' -fuzztime=30s .
+
   lint:
     name: Lint
     runs-on: ubuntu-latest
