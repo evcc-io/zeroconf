@@ -591,7 +591,7 @@ func TestServer_HandleQuestion(t *testing.T) {
 
 	t.Run("subtype query", func(t *testing.T) {
 		s := createTestServer()
-		s.service.Subtypes = []string{"_printer"}
+		s.service.ServiceRecord = *newServiceRecord("myservice", "_http._tcp,_printer", "local")
 		resp := &dns.Msg{}
 		query := &dns.Msg{}
 		subtypeName := "_printer._sub." + s.service.ServiceName()
@@ -601,8 +601,8 @@ func TestServer_HandleQuestion(t *testing.T) {
 		if err != nil {
 			t.Errorf("handleQuestion failed: %v", err)
 		}
-		if len(resp.Answer) == 0 {
-			t.Error("Expected answers for subtype query")
+		if len(resp.Answer) != 1 || resp.Answer[0].Header().Name != subtypeName {
+			t.Errorf("Expected one PTR answer named %s, got %v", subtypeName, resp.Answer)
 		}
 	})
 
@@ -1004,6 +1004,48 @@ func TestMergeInterfaces_FullOverlap(t *testing.T) {
 	names := ifaceNames(result)
 	if !names["eth0"] || !names["wlan0"] {
 		t.Fatalf("expected eth0 and wlan0, got %v", names)
+	}
+}
+
+// TestServer_SetText_ConcurrentQuery must pass under -race: SetText runs while queries are answered.
+func TestServer_SetText_ConcurrentQuery(t *testing.T) {
+	mockIPv4 := mocks.NewMockPacketConn(t)
+	mockIPv4.EXPECT().WriteTo(mock.Anything, mock.Anything, mock.Anything).Return(0, nil).Maybe()
+
+	s := testServer(mockIPv4, nil, []net.Interface{{Index: 1, Name: "eth0"}})
+	s.service = newServiceEntry("myservice", "_http._tcp", "local")
+	s.service.Port = 8080
+	s.service.HostName = "myhost.local."
+	s.service.AddrIPv4 = []net.IP{net.ParseIP("192.168.1.100")}
+
+	query := new(dns.Msg)
+	query.SetQuestion(s.service.ServiceInstanceName(), dns.TypeANY)
+	from := &net.UDPAddr{IP: net.ParseIP("192.168.1.50"), Port: 5353}
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 100 {
+			s.SetText([]string{"key=value"})
+		}
+	})
+	for range 100 {
+		_ = s.handleQuery(query, 1, from)
+	}
+	wg.Wait()
+}
+
+func TestQualifyHostName(t *testing.T) {
+	for _, tc := range []struct{ host, domain, expected string }{
+		{"Laptop-1", "local", "Laptop-1.local."},
+		{"Laptop-1", "local.", "Laptop-1.local."},
+		{"MacBook-Air.local", "local", "MacBook-Air.local."},
+		{"MacBook-Air.local", "local.", "MacBook-Air.local."},
+		{"MacBook-Air.local.", "local.", "MacBook-Air.local."},
+		{"myhostlocal", "local.", "myhostlocal.local."},
+	} {
+		if got := qualifyHostName(tc.host, tc.domain); got != tc.expected {
+			t.Errorf("qualifyHostName(%q, %q) = %q, expected %q", tc.host, tc.domain, got, tc.expected)
+		}
 	}
 }
 
