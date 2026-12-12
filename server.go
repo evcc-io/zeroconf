@@ -206,6 +206,14 @@ type Server struct {
 	ttl            uint32
 
 	textMu sync.RWMutex // guards service.Text, which SetText replaces while recvLoop reads it
+
+	recentMu sync.Mutex
+	recent   map[recentRecord]time.Time // RFC6762 6: last multicast of a record per interface
+}
+
+type recentRecord struct {
+	ifIndex int
+	rr      string
 }
 
 // Constructs server structure
@@ -414,13 +422,76 @@ func (s *Server) handleQuery(query *dns.Msg, ifIndex int, from net.Addr) error {
 		}
 	}
 
-	if len(multicast.Answer) > 0 {
-		if e := s.multicastResponse(&multicast, ifIndex); e != nil {
-			err = e
-		}
+	if len(multicast.Answer) == 0 {
+		return err
 	}
 
+	if !slices.ContainsFunc(multicast.Answer, isSharedRecord) {
+		if e := s.multicastQueryResponse(&multicast, ifIndex); e != nil {
+			err = e
+		}
+		return err
+	}
+
+	// RFC6762 6: delay responses with shared records by 20-120 ms
+	s.refCount.Add(1)
+	go func() {
+		defer s.refCount.Done()
+		select {
+		case <-time.After(sharedResponseDelay()):
+			_ = s.multicastQueryResponse(&multicast, ifIndex)
+		case <-s.shouldShutdown:
+		}
+	}()
+
 	return err
+}
+
+func sharedResponseDelay() time.Duration {
+	return 20*time.Millisecond + time.Duration(rand.Int63n(int64(100*time.Millisecond)))
+}
+
+// isSharedRecord reports whether rr is shared; all other records this server answers with are unique.
+func isSharedRecord(rr dns.RR) bool {
+	return rr.Header().Rrtype == dns.TypePTR
+}
+
+// multicastQueryResponse multicasts resp without the answers multicast on ifIndex within the last second (RFC6762 6).
+func (s *Server) multicastQueryResponse(resp *dns.Msg, ifIndex int) error {
+	now := time.Now()
+	var answers []dns.RR
+
+	s.recentMu.Lock()
+	if s.recent == nil {
+		s.recent = make(map[recentRecord]time.Time)
+	}
+	for k, t := range s.recent {
+		if now.Sub(t) >= time.Second {
+			delete(s.recent, k)
+		}
+	}
+	for _, rr := range resp.Answer {
+		k := recentRecord{ifIndex, recordKey(rr)}
+		if _, ok := s.recent[k]; !ok {
+			s.recent[k] = now
+			answers = append(answers, rr)
+		}
+	}
+	s.recentMu.Unlock()
+
+	if len(answers) == 0 {
+		return nil
+	}
+	resp.Answer = answers
+	return s.multicastResponse(resp, ifIndex)
+}
+
+// recordKey identifies rr independent of its TTL and cache-flush bit.
+func recordKey(rr dns.RR) string {
+	rr = dns.Copy(rr)
+	rr.Header().Ttl = 0
+	rr.Header().Class &^= qClassCacheFlush
+	return rr.String()
 }
 
 func newResponse(query *dns.Msg) dns.Msg {
