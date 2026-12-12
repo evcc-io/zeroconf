@@ -465,7 +465,11 @@ func (s *Server) handleQuery(query *dns.Msg, ifIndex int, from net.Addr) error {
 		defer s.refCount.Done()
 		select {
 		case <-time.After(sharedResponseDelay()):
-			_ = s.multicastQueryResponse(&multicast, ifIndex, time.Second)
+			// Shutdown holds the lock from the goodbye on, so nothing is sent after it
+			if s.shutdownLock.TryLock() {
+				_ = s.multicastQueryResponse(&multicast, ifIndex, time.Second)
+				s.shutdownLock.Unlock()
+			}
 		case <-s.shouldShutdown:
 		}
 	}()
