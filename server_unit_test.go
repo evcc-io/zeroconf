@@ -1033,3 +1033,18 @@ func TestServer_SetText_ConcurrentQuery(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestQualifyHostName(t *testing.T) {
+	for _, tc := range []struct{ host, domain, expected string }{
+		{"Laptop-1", "local", "Laptop-1.local."},
+		{"Laptop-1", "local.", "Laptop-1.local."},
+		{"MacBook-Air.local", "local", "MacBook-Air.local."},
+		{"MacBook-Air.local", "local.", "MacBook-Air.local."},
+		{"MacBook-Air.local.", "local.", "MacBook-Air.local."},
+		{"myhostlocal", "local.", "myhostlocal.local."},
+	} {
+		if got := qualifyHostName(tc.host, tc.domain); got != tc.expected {
+			t.Errorf("qualifyHostName(%q, %q) = %q, expected %q", tc.host, tc.domain, got, tc.expected)
+		}
+	}
+}
