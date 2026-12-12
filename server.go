@@ -373,7 +373,12 @@ func (s *Server) handleQuery(query *dns.Msg, ifIndex int, from net.Addr) error {
 			continue
 		}
 
-		if isUnicastQuestion(q) {
+		if isLegacyUnicast(from) {
+			toLegacyUnicastResponse(&resp, q)
+			if e := s.unicastResponse(&resp, ifIndex, from); e != nil {
+				err = e
+			}
+		} else if isUnicastQuestion(q) {
 			// Send unicast
 			if e := s.unicastResponse(&resp, ifIndex, from); e != nil {
 				err = e
@@ -819,6 +824,23 @@ func (s *Server) multicastResponse(msg *dns.Msg, ifIndex int) error {
 	}
 
 	return nil
+}
+
+// RFC6762 6.7: a query from a source port other than 5353 comes from a legacy resolver.
+func isLegacyUnicast(from net.Addr) bool {
+	addr, ok := from.(*net.UDPAddr)
+	return ok && addr.Port != ipv4Addr.Port
+}
+
+// toLegacyUnicastResponse turns resp into a conventional unicast DNS response (RFC6762 6.7):
+// it repeats the question, clears the cache-flush bit and caps TTLs at 10 seconds.
+func toLegacyUnicastResponse(resp *dns.Msg, q dns.Question) {
+	resp.Question = []dns.Question{q}
+	for _, rr := range append(resp.Answer, resp.Extra...) {
+		hdr := rr.Header()
+		hdr.Class &^= qClassCacheFlush
+		hdr.Ttl = min(hdr.Ttl, 10)
+	}
 }
 
 func isUnicastQuestion(q dns.Question) bool {

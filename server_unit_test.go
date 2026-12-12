@@ -1006,3 +1006,51 @@ func TestMergeInterfaces_FullOverlap(t *testing.T) {
 		t.Fatalf("expected eth0 and wlan0, got %v", names)
 	}
 }
+
+// TestServer_HandleQuery_LegacyUnicast verifies RFC6762 6.7 responses to queries from a port other than 5353.
+func TestServer_HandleQuery_LegacyUnicast(t *testing.T) {
+	mockIPv4 := mocks.NewMockPacketConn(t)
+
+	var buf []byte
+	var dst net.Addr
+	mockIPv4.EXPECT().WriteTo(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+		func(b []byte, ifIndex int, addr net.Addr) (int, error) {
+			buf = append([]byte(nil), b...)
+			dst = addr
+			return len(b), nil
+		}).Once()
+
+	s := testServer(mockIPv4, nil, []net.Interface{{Index: 1, Name: "eth0"}})
+	s.service = newServiceEntry("myservice", "_http._tcp", "local")
+	s.service.Port = 8080
+	s.service.HostName = "myhost.local."
+	s.service.AddrIPv4 = []net.IP{net.ParseIP("192.168.1.100")}
+
+	query := new(dns.Msg)
+	query.SetQuestion(s.service.ServiceInstanceName(), dns.TypeANY)
+	from := &net.UDPAddr{IP: net.ParseIP("192.168.1.50"), Port: 54321}
+
+	if err := s.handleQuery(query, 1, from); err != nil {
+		t.Fatalf("handleQuery failed: %v", err)
+	}
+
+	if dst != from {
+		t.Fatalf("expected unicast reply to %v, got %v", from, dst)
+	}
+
+	resp := new(dns.Msg)
+	if err := resp.Unpack(buf); err != nil {
+		t.Fatalf("failed to unpack response: %v", err)
+	}
+	if resp.Id != query.Id {
+		t.Errorf("expected query ID %d, got %d", query.Id, resp.Id)
+	}
+	if len(resp.Question) != 1 || resp.Question[0] != query.Question[0] {
+		t.Errorf("expected question %v, got %v", query.Question, resp.Question)
+	}
+	for _, rr := range append(resp.Answer, resp.Extra...) {
+		if hdr := rr.Header(); hdr.Ttl > 10 || hdr.Class&qClassCacheFlush != 0 {
+			t.Errorf("record %v: want TTL <= 10 and no cache-flush bit", rr)
+		}
+	}
+}
