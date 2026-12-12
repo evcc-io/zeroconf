@@ -21,6 +21,9 @@ import (
 const (
 	// Number of Multicast responses sent for a query message (default: 1 < x < 9)
 	multicastRepetitions = 2
+
+	// Number of lost probe tie-breaks before the name is treated as taken
+	maxProbeDeferrals = 3
 )
 
 var defaultTTL uint32 = 3200
@@ -401,19 +404,21 @@ func (s *Server) handleQuery(query *dns.Msg, ifIndex int, from net.Addr) error {
 	s.nameMu.RLock()
 	defer s.nameMu.RUnlock()
 
-	// RFC6762 8.1: answer nothing while probing, and treat any response with a record for the name as a conflict
-	if name := s.probeName.Load(); name != nil {
-		if query.Response && (hasName(query.Answer, *name) || hasName(query.Extra, *name)) {
-			signal(s.probeConflict)
-		} else if !query.Response && s.losesTieBreak(query.Ns, *name) {
-			signal(s.probeDefer)
-		}
+	// RFC6762 6 and 11: only on-link responders sending from port 5353 can contest a name
+	fromPeer := func() bool { return !isLegacyUnicast(from) && isOnLink(from, ifIndex) }
+
+	// RFC6762 8.1 and 9: a response with different records for the name is a conflict, while probing or after
+	name := s.probeName.Load()
+	if query.Response && s.isConflict(query) && fromPeer() {
+		signal(s.probeConflict)
 		return nil
 	}
+	if name != nil && !query.Response && s.losesTieBreak(query.Ns, *name) && fromPeer() {
+		signal(s.probeDefer)
+	}
 
-	// RFC6762 9: a response with different records for the claimed name is a conflict
-	if query.Response && s.isConflict(query) {
-		signal(s.probeConflict)
+	// RFC6762 8.1: answer nothing while probing
+	if name != nil {
 		return nil
 	}
 
@@ -859,6 +864,7 @@ func (s *Server) sendProbes(timer *time.Timer) (bool, bool) {
 
 	q.Ns = s.probeRecords()
 
+	var deferrals int
 	for i := 0; i < 3; i++ {
 		if err := s.multicastResponse(q, 0); err != nil {
 			log.Println("[ERR] zeroconf: failed to send probe:", err.Error())
@@ -873,6 +879,10 @@ func (s *Server) sendProbes(timer *time.Timer) (bool, bool) {
 		case <-s.probeConflict:
 			return true, true
 		case <-s.probeDefer:
+			// a host that keeps winning the tie-break holds the name, rename instead of deferring forever
+			if deferrals++; deferrals >= maxProbeDeferrals {
+				return true, true
+			}
 			// RFC6762 8.2: defer to the winner, wait one second and probe again
 			timer.Reset(time.Second)
 			select {
@@ -993,16 +1003,6 @@ func drain(ch chan struct{}) {
 func (s *Server) setProbeName() {
 	name := canonicalName(s.service.ServiceInstanceName())
 	s.probeName.Store(&name)
-}
-
-// hasName reports whether any record is owned by name.
-func hasName(rrs []dns.RR, name string) bool {
-	for _, rr := range rrs {
-		if strings.EqualFold(rr.Header().Name, name) {
-			return true
-		}
-	}
-	return false
 }
 
 // canonicalName returns name in the escaped presentation format of received messages.

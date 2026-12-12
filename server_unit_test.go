@@ -1,6 +1,7 @@
 package zeroconf
 
 import (
+	"bytes"
 	"errors"
 	"net"
 	"sync"
@@ -1267,7 +1268,7 @@ func TestServer_Probe_RenamesOnConflict(t *testing.T) {
 		Port:   80,
 		Target: "other.local.",
 	}}
-	_ = s.handleQuery(resp, 1, &net.UDPAddr{IP: net.ParseIP("192.168.1.50"), Port: 5353})
+	fromPeer(t, s, resp)
 
 	for {
 		if q := next().Question[0]; q.Name != "myservice._http._tcp.local." {
@@ -1469,6 +1470,11 @@ func TestServer_Shutdown_NoDelayedResponseAfterGoodbye(t *testing.T) {
 	}
 }
 
+// fromPeer passes msg to handleQuery as sent by an on-link mDNS peer.
+func fromPeer(t *testing.T, s *Server, msg *dns.Msg) {
+	_ = s.handleQuery(msg, loopbackInterface(t).Index, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5353})
+}
+
 // probingServer starts probe() on a mock connection and returns every message the server sends.
 func probingServer(t *testing.T) (*Server, func() *dns.Msg) {
 	mockIPv4 := mocks.NewMockPacketConn(t)
@@ -1572,7 +1578,7 @@ func TestServer_Probe_DefersOnLostTieBreak(t *testing.T) {
 	probe := new(dns.Msg)
 	probe.SetQuestion("myservice._http._tcp.local.", dns.TypeANY)
 	probe.Ns = withSRV(s.probeRecords(), 9090)
-	_ = s.handleQuery(probe, 1, &net.UDPAddr{IP: net.ParseIP("192.168.1.50"), Port: 5353})
+	fromPeer(t, s, probe)
 
 	var deferred bool
 	last := time.Now()
@@ -1615,7 +1621,7 @@ func TestServer_HandleQuery_ConflictAfterProbing(t *testing.T) {
 		resp := new(dns.Msg)
 		resp.Response = true
 		resp.Answer = []dns.RR{tc.rr}
-		_ = s.handleQuery(resp, 1, &net.UDPAddr{IP: net.ParseIP("192.168.1.50"), Port: 5353})
+		fromPeer(t, s, resp)
 
 		select {
 		case <-s.probeConflict:
@@ -1640,7 +1646,7 @@ func TestServer_Probe_RenamesOnConflictAfterProbing(t *testing.T) {
 	resp := new(dns.Msg)
 	resp.Response = true
 	resp.Answer = []dns.RR{otherSRV(9090, 120)}
-	_ = s.handleQuery(resp, 1, &net.UDPAddr{IP: net.ParseIP("192.168.1.50"), Port: 5353})
+	fromPeer(t, s, resp)
 
 	for {
 		msg := next()
@@ -1651,5 +1657,73 @@ func TestServer_Probe_RenamesOnConflictAfterProbing(t *testing.T) {
 			t.Fatalf("expected renamed probe, got %v", q)
 		}
 		return
+	}
+}
+
+// TestRdata_IgnoresReceivedRdlength verifies that a bogus Rdlength of a received record cannot slice out of bounds.
+func TestRdata_IgnoresReceivedRdlength(t *testing.T) {
+	want := rdata(otherSRV(9090, 120))
+	for _, rdlength := range []uint16{0, 1, 0xffff} {
+		srv := otherSRV(9090, 120)
+		srv.Hdr.Rdlength = rdlength
+		if got := rdata(srv); !bytes.Equal(got, want) {
+			t.Errorf("rdlength %d: expected %x, got %x", rdlength, want, got)
+		}
+	}
+}
+
+// TestServer_HandleQuery_IgnoresNonPeers verifies that only on-link senders on port 5353 contest a name.
+func TestServer_HandleQuery_IgnoresNonPeers(t *testing.T) {
+	lo := loopbackInterface(t)
+	s := testServer(nil, nil, nil)
+	s.probeConflict = make(chan struct{}, 1)
+	s.probeDefer = make(chan struct{}, 1)
+	s.service = newServiceEntry("myservice", "_http._tcp", "local")
+	s.service.Port = 8080
+	s.service.HostName = "myhost.local."
+
+	resp := new(dns.Msg)
+	resp.Response = true
+	resp.Answer = []dns.RR{otherSRV(9090, 120)}
+	probe := new(dns.Msg)
+	probe.SetQuestion("myservice._http._tcp.local.", dns.TypeANY)
+	probe.Ns = withSRV(s.probeRecords(), 9090)
+
+	for _, from := range []*net.UDPAddr{
+		{IP: net.ParseIP("192.168.1.50"), Port: 5353}, // off-link
+		{IP: net.IPv4(127, 0, 0, 1), Port: 54321},     // not an mDNS responder
+	} {
+		_ = s.handleQuery(resp, lo.Index, from)
+		s.setProbeName()
+		_ = s.handleQuery(probe, lo.Index, from)
+		s.probeName.Store(nil)
+
+		select {
+		case <-s.probeConflict:
+			t.Errorf("%v: unexpected conflict", from)
+		case <-s.probeDefer:
+			t.Errorf("%v: unexpected tie-break deferral", from)
+		default:
+		}
+	}
+}
+
+// TestServer_Probe_RenamesAfterRepeatedLostTieBreaks verifies that deferring to a simultaneous prober is bounded.
+func TestServer_Probe_RenamesAfterRepeatedLostTieBreaks(t *testing.T) {
+	s, next := probingServer(t)
+
+	probe := new(dns.Msg)
+	probe.SetQuestion("myservice._http._tcp.local.", dns.TypeANY)
+	probe.Ns = withSRV(s.probeRecords(), 9090)
+
+	for {
+		msg := next()
+		if msg.Response {
+			t.Fatal("announced despite losing every tie-break")
+		}
+		if msg.Question[0].Name == `myservice\ \(2\)._http._tcp.local.` {
+			return
+		}
+		fromPeer(t, s, probe)
 	}
 }
