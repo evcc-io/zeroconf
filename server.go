@@ -482,6 +482,7 @@ func (s *Server) handleQuery(query *dns.Msg, ifIndex int, from net.Addr) error {
 	}
 
 	// RFC6762 6: delay responses with shared records by 20-120 ms
+	instance := s.service.ServiceInstanceName()
 	s.refCount.Add(1)
 	go func() {
 		defer s.refCount.Done()
@@ -489,7 +490,12 @@ func (s *Server) handleQuery(query *dns.Msg, ifIndex int, from net.Addr) error {
 		case <-time.After(sharedResponseDelay()):
 			// Shutdown holds the lock from the goodbye on, so nothing is sent after it
 			if s.shutdownLock.TryLock() {
-				_ = s.multicastQueryResponse(&multicast, ifIndex, time.Second)
+				// a rename on conflict makes the answer stale
+				s.nameMu.RLock()
+				if s.probeName.Load() == nil && s.service.ServiceInstanceName() == instance {
+					_ = s.multicastQueryResponse(&multicast, ifIndex, time.Second)
+				}
+				s.nameMu.RUnlock()
 				s.shutdownLock.Unlock()
 			}
 		case <-s.shouldShutdown:
