@@ -289,6 +289,10 @@ func (s *Server) SetText(text []string) {
 func (s *Server) text() []string {
 	s.textMu.RLock()
 	defer s.textMu.RUnlock()
+	// RFC 6763 6.1: an empty TXT record must contain a single zero-length string
+	if len(s.service.Text) == 0 {
+		return []string{""}
+	}
 	return s.service.Text
 }
 
