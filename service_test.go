@@ -2,16 +2,19 @@ package zeroconf
 
 import (
 	"context"
+	"fmt"
 	"log"
+	"os"
 	"sync"
 	"testing"
 	"time"
 )
 
 var (
-	mdnsName    = "test--xxxxxxxxxxxx"
-	mdnsService = "_test--xxxx._tcp"
-	mdnsSubtype = "_test--xxxx._tcp,_fancy"
+	mdnsName = "test--xxxxxxxxxxxx"
+	// per-process service type: concurrent test runs on one host must not see each other
+	mdnsService = fmt.Sprintf("_test--%04x._tcp", os.Getpid()&0xffff)
+	mdnsSubtype = mdnsService + ",_fancy"
 	mdnsDomain  = "local."
 	mdnsPort    = 8888
 )
