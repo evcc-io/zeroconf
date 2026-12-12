@@ -867,6 +867,7 @@ func TestServer_HandleQuery_RespondsToQueries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("handleQuery failed: %v", err)
 	}
+	s.refCount.Wait() // PTR answers are delayed
 
 	// Verify response was sent
 	mu.Lock()
@@ -1205,6 +1206,7 @@ func TestServer_HandleQuery_AggregatesMulticast(t *testing.T) {
 	if err := s.handleQuery(query, 1, &net.UDPAddr{IP: net.ParseIP("192.168.1.50"), Port: 5353}); err != nil {
 		t.Fatalf("handleQuery failed: %v", err)
 	}
+	s.refCount.Wait() // PTR answers are delayed
 
 	if len(sent) != 1 {
 		t.Fatalf("expected 1 multicast response, got %d", len(sent))
@@ -1274,6 +1276,196 @@ func TestServer_Probe_RenamesOnConflict(t *testing.T) {
 			}
 			return
 		}
+	}
+}
+
+func TestSharedResponseDelay(t *testing.T) {
+	for range 1000 {
+		if d := sharedResponseDelay(); d < 20*time.Millisecond || d > 120*time.Millisecond {
+			t.Fatalf("delay %v outside 20-120 ms", d)
+		}
+	}
+}
+
+func TestServer_HandleQuery_DelaysSharedAnswers(t *testing.T) {
+	mockIPv4 := mocks.NewMockPacketConn(t)
+
+	var mu sync.Mutex
+	var sentAt []time.Time
+	mockIPv4.EXPECT().WriteTo(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+		func(b []byte, ifIndex int, dst net.Addr) (int, error) {
+			mu.Lock()
+			sentAt = append(sentAt, time.Now())
+			mu.Unlock()
+			return len(b), nil
+		}).Maybe()
+
+	s := testServer(mockIPv4, nil, []net.Interface{{Index: 1, Name: "eth0"}})
+	s.service = newServiceEntry("myservice", "_http._tcp", "local")
+	s.service.Port = 8080
+	s.service.HostName = "myhost.local."
+	s.service.AddrIPv4 = []net.IP{net.ParseIP("192.168.1.100")}
+	from := &net.UDPAddr{IP: net.ParseIP("192.168.1.50"), Port: 5353}
+
+	// unique records only: sent immediately
+	query := new(dns.Msg)
+	query.SetQuestion(s.service.HostName, dns.TypeA)
+	if err := s.handleQuery(query, 1, from); err != nil {
+		t.Fatalf("handleQuery failed: %v", err)
+	}
+	mu.Lock()
+	if len(sentAt) != 1 {
+		t.Fatalf("expected immediate response for unique records, got %d", len(sentAt))
+	}
+	sentAt = nil
+	mu.Unlock()
+
+	// shared PTR record: delayed by at least 20 ms
+	query.SetQuestion(s.service.ServiceName(), dns.TypePTR)
+	start := time.Now()
+	if err := s.handleQuery(query, 1, from); err != nil {
+		t.Fatalf("handleQuery failed: %v", err)
+	}
+	s.refCount.Wait()
+	if len(sentAt) != 1 {
+		t.Fatalf("expected 1 delayed response, got %d", len(sentAt))
+	}
+	if d := sentAt[0].Sub(start); d < 20*time.Millisecond {
+		t.Errorf("shared answer sent after %v, want >= 20 ms", d)
+	}
+}
+
+func TestServer_HandleQuery_RateLimitsMulticast(t *testing.T) {
+	mockIPv4 := mocks.NewMockPacketConn(t)
+
+	var sent int
+	mockIPv4.EXPECT().WriteTo(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+		func(b []byte, ifIndex int, dst net.Addr) (int, error) {
+			sent++
+			return len(b), nil
+		}).Maybe()
+
+	s := testServer(mockIPv4, nil, []net.Interface{{Index: 1, Name: "eth0"}, {Index: 2, Name: "eth1"}})
+	s.service = newServiceEntry("myservice", "_http._tcp", "local")
+	s.service.Port = 8080
+	s.service.HostName = "myhost.local."
+	s.service.AddrIPv4 = []net.IP{net.ParseIP("192.168.1.100")}
+	from := &net.UDPAddr{IP: net.ParseIP("192.168.1.50"), Port: 5353}
+
+	query := new(dns.Msg)
+	query.SetQuestion(s.service.HostName, dns.TypeA)
+	for range 2 {
+		if err := s.handleQuery(query, 1, from); err != nil {
+			t.Fatalf("handleQuery failed: %v", err)
+		}
+	}
+	if sent != 1 {
+		t.Fatalf("expected 1 multicast within 1 s, got %d", sent)
+	}
+
+	// other interface is not limited
+	if err := s.handleQuery(query, 2, from); err != nil {
+		t.Fatalf("handleQuery failed: %v", err)
+	}
+	if sent != 2 {
+		t.Fatalf("expected multicast on other interface, got %d", sent)
+	}
+
+	// after 1 s the record may be multicast again
+	s.recentMu.Lock()
+	for k := range s.recent {
+		s.recent[k] = time.Now().Add(-time.Second)
+	}
+	s.recentMu.Unlock()
+	if err := s.handleQuery(query, 1, from); err != nil {
+		t.Fatalf("handleQuery failed: %v", err)
+	}
+	if sent != 3 {
+		t.Fatalf("expected multicast after 1 s, got %d", sent)
+	}
+
+	// probe queries may be answered again after 250 ms
+	probe := query.Copy()
+	probe.Ns = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: s.service.HostName, Rrtype: dns.TypeA, Class: dns.ClassINET}, A: net.ParseIP("192.168.1.99")}}
+	if err := s.handleQuery(probe, 1, from); err != nil {
+		t.Fatalf("handleQuery failed: %v", err)
+	}
+	if sent != 3 {
+		t.Fatalf("expected no probe answer within 250 ms, got %d", sent)
+	}
+	s.recentMu.Lock()
+	for k := range s.recent {
+		s.recent[k] = time.Now().Add(-250 * time.Millisecond)
+	}
+	s.recentMu.Unlock()
+	if err := s.handleQuery(probe, 1, from); err != nil {
+		t.Fatalf("handleQuery failed: %v", err)
+	}
+	if sent != 4 {
+		t.Fatalf("expected probe answer after 250 ms, got %d", sent)
+	}
+}
+
+func TestServer_Shutdown_DropsPendingDelayedResponse(t *testing.T) {
+	mockIPv4 := mocks.NewMockPacketConn(t)
+
+	var sent int
+	mockIPv4.EXPECT().WriteTo(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+		func(b []byte, ifIndex int, dst net.Addr) (int, error) {
+			sent++
+			return len(b), nil
+		}).Maybe()
+	mockIPv4.EXPECT().Close().Return(nil).Once()
+
+	s := testServer(mockIPv4, nil, []net.Interface{{Index: 1, Name: "eth0"}})
+	s.service = newServiceEntry("myservice", "_http._tcp", "local")
+	s.service.Port = 8080
+	s.service.HostName = "myhost.local."
+
+	query := new(dns.Msg)
+	query.SetQuestion(s.service.ServiceName(), dns.TypePTR)
+	if err := s.handleQuery(query, 1, &net.UDPAddr{IP: net.ParseIP("192.168.1.50"), Port: 5353}); err != nil {
+		t.Fatalf("handleQuery failed: %v", err)
+	}
+
+	start := time.Now()
+	s.Shutdown()
+	if d := time.Since(start); d >= 20*time.Millisecond {
+		t.Errorf("Shutdown blocked %v on pending response", d)
+	}
+	if sent != 1 {
+		t.Errorf("expected only the goodbye packet, got %d writes", sent)
+	}
+}
+
+func TestServer_Shutdown_NoDelayedResponseAfterGoodbye(t *testing.T) {
+	mockIPv4 := mocks.NewMockPacketConn(t)
+
+	var sent int
+	mockIPv4.EXPECT().WriteTo(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+		func(b []byte, ifIndex int, dst net.Addr) (int, error) {
+			sent++
+			return len(b), nil
+		}).Maybe()
+
+	s := testServer(mockIPv4, nil, []net.Interface{{Index: 1, Name: "eth0"}})
+	s.service = newServiceEntry("myservice", "_http._tcp", "local")
+	s.service.Port = 8080
+	s.service.HostName = "myhost.local."
+
+	// Shutdown holds the lock from the goodbye until all routines are done
+	s.shutdownLock.Lock()
+	defer s.shutdownLock.Unlock()
+
+	query := new(dns.Msg)
+	query.SetQuestion(s.service.ServiceName(), dns.TypePTR)
+	if err := s.handleQuery(query, 1, &net.UDPAddr{IP: net.ParseIP("192.168.1.50"), Port: 5353}); err != nil {
+		t.Fatalf("handleQuery failed: %v", err)
+	}
+	s.refCount.Wait()
+
+	if sent != 0 {
+		t.Errorf("expected no response after the goodbye, got %d writes", sent)
 	}
 }
 

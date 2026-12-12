@@ -214,6 +214,14 @@ type Server struct {
 	probeName     atomic.Pointer[string] // name being probed, nil once the name is claimed
 	probeConflict chan struct{}
 	probeDefer    chan struct{} // RFC6762 8.2: lost the tie-break against a simultaneous probe
+
+	recentMu sync.Mutex
+	recent   map[recentRecord]time.Time // RFC6762 6: last multicast of a record per interface
+}
+
+type recentRecord struct {
+	ifIndex int
+	rr      string
 }
 
 // Constructs server structure
@@ -449,13 +457,88 @@ func (s *Server) handleQuery(query *dns.Msg, ifIndex int, from net.Addr) error {
 		}
 	}
 
-	if len(multicast.Answer) > 0 {
-		if e := s.multicastResponse(&multicast, ifIndex); e != nil {
-			err = e
-		}
+	if len(multicast.Answer) == 0 {
+		return err
 	}
 
+	// RFC6762 6: answers to probe queries may repeat after 250 ms and are not delayed
+	if len(query.Ns) > 0 {
+		if e := s.multicastQueryResponse(&multicast, ifIndex, 250*time.Millisecond); e != nil {
+			err = e
+		}
+		return err
+	}
+
+	if !slices.ContainsFunc(multicast.Answer, isSharedRecord) {
+		if e := s.multicastQueryResponse(&multicast, ifIndex, time.Second); e != nil {
+			err = e
+		}
+		return err
+	}
+
+	// RFC6762 6: delay responses with shared records by 20-120 ms
+	s.refCount.Add(1)
+	go func() {
+		defer s.refCount.Done()
+		select {
+		case <-time.After(sharedResponseDelay()):
+			// Shutdown holds the lock from the goodbye on, so nothing is sent after it
+			if s.shutdownLock.TryLock() {
+				_ = s.multicastQueryResponse(&multicast, ifIndex, time.Second)
+				s.shutdownLock.Unlock()
+			}
+		case <-s.shouldShutdown:
+		}
+	}()
+
 	return err
+}
+
+func sharedResponseDelay() time.Duration {
+	return 20*time.Millisecond + time.Duration(rand.Int63n(int64(100*time.Millisecond)))
+}
+
+// isSharedRecord reports whether rr is shared; all other records this server answers with are unique.
+func isSharedRecord(rr dns.RR) bool {
+	return rr.Header().Rrtype == dns.TypePTR
+}
+
+// multicastQueryResponse multicasts resp without the answers multicast on ifIndex within window (RFC6762 6).
+func (s *Server) multicastQueryResponse(resp *dns.Msg, ifIndex int, window time.Duration) error {
+	now := time.Now()
+	var answers []dns.RR
+
+	s.recentMu.Lock()
+	if s.recent == nil {
+		s.recent = make(map[recentRecord]time.Time)
+	}
+	for k, t := range s.recent {
+		if now.Sub(t) >= time.Second {
+			delete(s.recent, k)
+		}
+	}
+	for _, rr := range resp.Answer {
+		k := recentRecord{ifIndex, recordKey(rr)}
+		if t, ok := s.recent[k]; !ok || now.Sub(t) >= window {
+			s.recent[k] = now
+			answers = append(answers, rr)
+		}
+	}
+	s.recentMu.Unlock()
+
+	if len(answers) == 0 {
+		return nil
+	}
+	resp.Answer = answers
+	return s.multicastResponse(resp, ifIndex)
+}
+
+// recordKey identifies rr independent of its TTL and cache-flush bit.
+func recordKey(rr dns.RR) string {
+	rr = dns.Copy(rr)
+	rr.Header().Ttl = 0
+	rr.Header().Class &^= qClassCacheFlush
+	return rr.String()
 }
 
 func newResponse(query *dns.Msg) dns.Msg {
