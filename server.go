@@ -94,9 +94,7 @@ func Register(instance, service, domain string, port int, text []string, ifaces 
 		}
 	}
 
-	if !strings.HasSuffix(trimDot(entry.HostName), entry.Domain) {
-		entry.HostName = fmt.Sprintf("%s.%s.", trimDot(entry.HostName), trimDot(entry.Domain))
-	}
+	entry.HostName = qualifyHostName(entry.HostName, entry.Domain)
 
 	if len(ifaces) == 0 {
 		ifaces = NewInterfaceProvider().MulticastInterfaces()
@@ -147,9 +145,7 @@ func RegisterProxy(instance, service, domain string, port int, host string, ips 
 		return nil, fmt.Errorf("missing port")
 	}
 
-	if !strings.HasSuffix(trimDot(entry.HostName), entry.Domain) {
-		entry.HostName = fmt.Sprintf("%s.%s.", trimDot(entry.HostName), trimDot(entry.Domain))
-	}
+	entry.HostName = qualifyHostName(entry.HostName, entry.Domain)
 
 	for _, ip := range ips {
 		ipAddr := net.ParseIP(ip)
@@ -179,6 +175,16 @@ func RegisterProxy(instance, service, domain string, port int, host string, ips 
 	return s, nil
 }
 
+// qualifyHostName returns host as fully qualified name in domain, e.g. "foo.local.".
+// os.Hostname() on macOS already includes the domain ("foo.local").
+func qualifyHostName(host, domain string) string {
+	host, domain = trimDot(host), trimDot(domain)
+	if !strings.HasSuffix(host, "."+domain) {
+		host += "." + domain
+	}
+	return host + "."
+}
+
 const (
 	qClassCacheFlush uint16 = 1 << 15
 )
@@ -197,6 +203,8 @@ type Server struct {
 	refCount       sync.WaitGroup
 	isShutdown     bool
 	ttl            uint32
+
+	textMu sync.RWMutex // guards service.Text, which SetText replaces while recvLoop reads it
 }
 
 // Constructs server structure
@@ -272,8 +280,16 @@ func (s *Server) start() {
 
 // SetText updates and announces the TXT records
 func (s *Server) SetText(text []string) {
+	s.textMu.Lock()
 	s.service.Text = text
+	s.textMu.Unlock()
 	s.announceText()
+}
+
+func (s *Server) text() []string {
+	s.textMu.RLock()
+	defer s.textMu.RUnlock()
+	return s.service.Text
 }
 
 // Shutdown closes all udp connections and unregisters the service
@@ -450,9 +466,10 @@ func (s *Server) handleQuestion(q dns.Question, resp *dns.Msg, query *dns.Msg, i
 	default:
 		// handle matching subtype query
 		for _, subtype := range s.service.Subtypes {
-			subtype = fmt.Sprintf("%s._sub.%s", subtype, s.service.ServiceName())
 			if q.Name == subtype {
 				s.composeBrowsingAnswers(resp, ifIndex)
+				// RFC 6763 7.1: the PTR answering a subtype query carries the subtype name
+				resp.Answer[len(resp.Answer)-1].Header().Name = subtype
 				if isKnownAnswer(resp, query) {
 					resp.Answer = nil
 				}
@@ -483,7 +500,7 @@ func (s *Server) composeBrowsingAnswers(resp *dns.Msg, ifIndex int) {
 			Class:  dns.ClassINET,
 			Ttl:    s.ttl,
 		},
-		Txt: s.service.Text,
+		Txt: s.text(),
 	}
 	srv := &dns.SRV{
 		Hdr: dns.RR_Header{
@@ -536,7 +553,7 @@ func (s *Server) composeLookupAnswers(resp *dns.Msg, ttl uint32, ifIndex int, fl
 			Class:  dns.ClassINET | qClassCacheFlush,
 			Ttl:    ttl,
 		},
-		Txt: s.service.Text,
+		Txt: s.text(),
 	}
 	dnssd := &dns.PTR{
 		Hdr: dns.RR_Header{
@@ -614,7 +631,7 @@ func (s *Server) probe() {
 			Class:  dns.ClassINET,
 			Ttl:    s.ttl,
 		},
-		Txt: s.service.Text,
+		Txt: s.text(),
 	}
 	q.Ns = []dns.RR{srv, txt}
 
@@ -686,7 +703,7 @@ func (s *Server) announceText() {
 			Class:  dns.ClassINET | qClassCacheFlush,
 			Ttl:    s.ttl,
 		},
-		Txt: s.service.Text,
+		Txt: s.text(),
 	}
 
 	resp.Answer = []dns.RR{txt}
