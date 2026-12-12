@@ -179,15 +179,6 @@ func RegisterProxy(instance, service, domain string, port int, host string, ips 
 	return s, nil
 }
 
-// txtStrings returns the TXT record strings. RFC 6763 6.1: an empty TXT record
-// must contain a single zero-length string.
-func txtStrings(text []string) []string {
-	if len(text) == 0 {
-		return []string{""}
-	}
-	return text
-}
-
 const (
 	qClassCacheFlush uint16 = 1 << 15
 )
@@ -206,6 +197,8 @@ type Server struct {
 	refCount       sync.WaitGroup
 	isShutdown     bool
 	ttl            uint32
+
+	textMu sync.RWMutex // guards service.Text, which SetText replaces while recvLoop reads it
 }
 
 // Constructs server structure
@@ -281,8 +274,20 @@ func (s *Server) start() {
 
 // SetText updates and announces the TXT records
 func (s *Server) SetText(text []string) {
+	s.textMu.Lock()
 	s.service.Text = text
+	s.textMu.Unlock()
 	s.announceText()
+}
+
+func (s *Server) text() []string {
+	s.textMu.RLock()
+	defer s.textMu.RUnlock()
+	// RFC 6763 6.1: an empty TXT record must contain a single zero-length string
+	if len(s.service.Text) == 0 {
+		return []string{""}
+	}
+	return s.service.Text
 }
 
 // Shutdown closes all udp connections and unregisters the service
@@ -481,7 +486,7 @@ func (s *Server) composeBrowsingAnswers(resp *dns.Msg, ifIndex int) {
 			Class:  dns.ClassINET,
 			Ttl:    s.ttl,
 		},
-		Txt: txtStrings(s.service.Text),
+		Txt: s.text(),
 	}
 	srv := &dns.SRV{
 		Hdr: dns.RR_Header{
@@ -534,7 +539,7 @@ func (s *Server) composeLookupAnswers(resp *dns.Msg, ttl uint32, ifIndex int, fl
 			Class:  dns.ClassINET | qClassCacheFlush,
 			Ttl:    ttl,
 		},
-		Txt: txtStrings(s.service.Text),
+		Txt: s.text(),
 	}
 	dnssd := &dns.PTR{
 		Hdr: dns.RR_Header{
@@ -612,7 +617,7 @@ func (s *Server) probe() {
 			Class:  dns.ClassINET,
 			Ttl:    s.ttl,
 		},
-		Txt: txtStrings(s.service.Text),
+		Txt: s.text(),
 	}
 	q.Ns = []dns.RR{srv, txt}
 
@@ -684,7 +689,7 @@ func (s *Server) announceText() {
 			Class:  dns.ClassINET | qClassCacheFlush,
 			Ttl:    s.ttl,
 		},
-		Txt: txtStrings(s.service.Text),
+		Txt: s.text(),
 	}
 
 	resp.Answer = []dns.RR{txt}
