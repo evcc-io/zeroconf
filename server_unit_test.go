@@ -1138,7 +1138,7 @@ func TestServer_HandleQuery_LegacyUnicast(t *testing.T) {
 }
 
 // loopbackInterface returns the loopback interface, whose 127.0.0.0/8 subnet makes 127.0.0.1 on-link.
-func loopbackInterface(t *testing.T) net.Interface {
+func loopbackInterface(t testing.TB) net.Interface {
 	t.Helper()
 	ifaces, err := net.Interfaces()
 	if err != nil {
