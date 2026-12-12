@@ -1437,3 +1437,34 @@ func TestServer_Shutdown_DropsPendingDelayedResponse(t *testing.T) {
 		t.Errorf("expected only the goodbye packet, got %d writes", sent)
 	}
 }
+
+func TestServer_Shutdown_NoDelayedResponseAfterGoodbye(t *testing.T) {
+	mockIPv4 := mocks.NewMockPacketConn(t)
+
+	var sent int
+	mockIPv4.EXPECT().WriteTo(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+		func(b []byte, ifIndex int, dst net.Addr) (int, error) {
+			sent++
+			return len(b), nil
+		}).Maybe()
+
+	s := testServer(mockIPv4, nil, []net.Interface{{Index: 1, Name: "eth0"}})
+	s.service = newServiceEntry("myservice", "_http._tcp", "local")
+	s.service.Port = 8080
+	s.service.HostName = "myhost.local."
+
+	// Shutdown holds the lock from the goodbye until all routines are done
+	s.shutdownLock.Lock()
+	defer s.shutdownLock.Unlock()
+
+	query := new(dns.Msg)
+	query.SetQuestion(s.service.ServiceName(), dns.TypePTR)
+	if err := s.handleQuery(query, 1, &net.UDPAddr{IP: net.ParseIP("192.168.1.50"), Port: 5353}); err != nil {
+		t.Fatalf("handleQuery failed: %v", err)
+	}
+	s.refCount.Wait()
+
+	if sent != 0 {
+		t.Errorf("expected no response after the goodbye, got %d writes", sent)
+	}
+}
