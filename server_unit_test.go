@@ -1007,6 +1007,33 @@ func TestMergeInterfaces_FullOverlap(t *testing.T) {
 	}
 }
 
+// TestServer_SetText_ConcurrentQuery must pass under -race: SetText runs while queries are answered.
+func TestServer_SetText_ConcurrentQuery(t *testing.T) {
+	mockIPv4 := mocks.NewMockPacketConn(t)
+	mockIPv4.EXPECT().WriteTo(mock.Anything, mock.Anything, mock.Anything).Return(0, nil).Maybe()
+
+	s := testServer(mockIPv4, nil, []net.Interface{{Index: 1, Name: "eth0"}})
+	s.service = newServiceEntry("myservice", "_http._tcp", "local")
+	s.service.Port = 8080
+	s.service.HostName = "myhost.local."
+	s.service.AddrIPv4 = []net.IP{net.ParseIP("192.168.1.100")}
+
+	query := new(dns.Msg)
+	query.SetQuestion(s.service.ServiceInstanceName(), dns.TypeANY)
+	from := &net.UDPAddr{IP: net.ParseIP("192.168.1.50"), Port: 5353}
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 100 {
+			s.SetText([]string{"key=value"})
+		}
+	})
+	for range 100 {
+		_ = s.handleQuery(query, 1, from)
+	}
+	wg.Wait()
+}
+
 func TestQualifyHostName(t *testing.T) {
 	for _, tc := range []struct{ host, domain, expected string }{
 		{"Laptop-1", "local", "Laptop-1.local."},
