@@ -1216,6 +1216,69 @@ func TestServer_HandleQuery_AggregatesMulticast(t *testing.T) {
 	}
 }
 
+// TestServer_Probe_RenamesOnConflict verifies RFC6762 8.1 probing: ANY probes, and a rename when another host answers for the name.
+func TestServer_Probe_RenamesOnConflict(t *testing.T) {
+	mockIPv4 := mocks.NewMockPacketConn(t)
+
+	probes := make(chan *dns.Msg, 16)
+	mockIPv4.EXPECT().WriteTo(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+		func(b []byte, ifIndex int, dst net.Addr) (int, error) {
+			msg := new(dns.Msg)
+			if err := msg.Unpack(b); err == nil && !msg.Response {
+				probes <- msg
+			}
+			return len(b), nil
+		}).Maybe()
+
+	s := testServer(mockIPv4, nil, []net.Interface{{Index: 1, Name: "eth0"}})
+	s.probeConflict = make(chan struct{}, 1)
+	s.service = newServiceEntry("myservice", "_http._tcp", "local")
+	s.service.Port = 8080
+	s.service.HostName = "myhost.local."
+
+	s.setProbeName()
+	s.refCount.Add(1)
+	go s.probe()
+	defer func() {
+		close(s.shouldShutdown)
+		s.refCount.Wait()
+	}()
+
+	next := func() *dns.Msg {
+		select {
+		case msg := <-probes:
+			return msg
+		case <-time.After(5 * time.Second):
+			t.Fatal("timeout waiting for probe")
+			return nil
+		}
+	}
+
+	probe := next()
+	if q := probe.Question[0]; q.Name != "myservice._http._tcp.local." || q.Qtype != dns.TypeANY {
+		t.Fatalf("unexpected probe question %v", q)
+	}
+
+	// another host already owns the name
+	resp := new(dns.Msg)
+	resp.Response = true
+	resp.Answer = []dns.RR{&dns.SRV{
+		Hdr:    dns.RR_Header{Name: "myservice._http._tcp.local.", Rrtype: dns.TypeSRV, Class: dns.ClassINET, Ttl: 120},
+		Port:   80,
+		Target: "other.local.",
+	}}
+	_ = s.handleQuery(resp, 1, &net.UDPAddr{IP: net.ParseIP("192.168.1.50"), Port: 5353})
+
+	for {
+		if q := next().Question[0]; q.Name != "myservice._http._tcp.local." {
+			if q.Name != `myservice\ \(2\)._http._tcp.local.` {
+				t.Fatalf("expected renamed probe, got %v", q)
+			}
+			return
+		}
+	}
+}
+
 func TestSharedResponseDelay(t *testing.T) {
 	for range 1000 {
 		if d := sharedResponseDelay(); d < 20*time.Millisecond || d > 120*time.Millisecond {
@@ -1319,6 +1382,27 @@ func TestServer_HandleQuery_RateLimitsMulticast(t *testing.T) {
 	}
 	if sent != 3 {
 		t.Fatalf("expected multicast after 1 s, got %d", sent)
+	}
+
+	// probe queries may be answered again after 250 ms
+	probe := query.Copy()
+	probe.Ns = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: s.service.HostName, Rrtype: dns.TypeA, Class: dns.ClassINET}, A: net.ParseIP("192.168.1.99")}}
+	if err := s.handleQuery(probe, 1, from); err != nil {
+		t.Fatalf("handleQuery failed: %v", err)
+	}
+	if sent != 3 {
+		t.Fatalf("expected no probe answer within 250 ms, got %d", sent)
+	}
+	s.recentMu.Lock()
+	for k := range s.recent {
+		s.recent[k] = time.Now().Add(-250 * time.Millisecond)
+	}
+	s.recentMu.Unlock()
+	if err := s.handleQuery(probe, 1, from); err != nil {
+		t.Fatalf("handleQuery failed: %v", err)
+	}
+	if sent != 4 {
+		t.Fatalf("expected probe answer after 250 ms, got %d", sent)
 	}
 }
 
