@@ -287,7 +287,7 @@ func (c *Client) mainloop(ctx context.Context, params *lookupParams) {
 					}
 					if _, ok := entries[rr.Ptr]; !ok {
 						entries[rr.Ptr] = newServiceEntry(
-							trimDot(strings.ReplaceAll(rr.Ptr, rr.Hdr.Name, "")),
+							unescapeLabel(strings.TrimSuffix(rr.Ptr, "."+rr.Hdr.Name)),
 							params.Service,
 							params.Domain)
 					}
@@ -300,7 +300,7 @@ func (c *Client) mainloop(ctx context.Context, params *lookupParams) {
 					}
 					if _, ok := entries[rr.Hdr.Name]; !ok {
 						entries[rr.Hdr.Name] = newServiceEntry(
-							trimDot(strings.Replace(rr.Hdr.Name, params.ServiceName(), "", 1)),
+							unescapeLabel(strings.TrimSuffix(rr.Hdr.Name, "."+params.ServiceName())),
 							params.Service,
 							params.Domain)
 					}
@@ -315,7 +315,7 @@ func (c *Client) mainloop(ctx context.Context, params *lookupParams) {
 					}
 					if _, ok := entries[rr.Hdr.Name]; !ok {
 						entries[rr.Hdr.Name] = newServiceEntry(
-							trimDot(strings.Replace(rr.Hdr.Name, params.ServiceName(), "", 1)),
+							unescapeLabel(strings.TrimSuffix(rr.Hdr.Name, "."+params.ServiceName())),
 							params.Service,
 							params.Domain)
 					}
@@ -347,7 +347,7 @@ func (c *Client) mainloop(ctx context.Context, params *lookupParams) {
 				if !e.Expiry.After(now) {
 					delete(entries, k)
 					if se, ok := sentEntries[k]; ok {
-						params.Removed <- se
+						send(ctx, params.Removed, se)
 						delete(sentEntries, k)
 					}
 					continue
@@ -378,13 +378,21 @@ func (c *Client) mainloop(ctx context.Context, params *lookupParams) {
 				// Submit entry to subscriber and cache it.
 				// This is also a point to possibly stop probing actively for a
 				// service entry.
-				params.Entries <- e
+				send(ctx, params.Entries, e)
 				sentEntries[k] = e
 				if !params.isBrowsing {
 					params.disableProbing()
 				}
 			}
 		}
+	}
+}
+
+// send delivers e unless ctx is done, so an unread channel cannot block shutdown.
+func send(ctx context.Context, ch chan<- *ServiceEntry, e *ServiceEntry) {
+	select {
+	case ch <- e:
+	case <-ctx.Done():
 	}
 }
 
@@ -494,7 +502,7 @@ func (c *Client) query(params *lookupParams) error {
 	// send the query
 	m := new(dns.Msg)
 	if params.Instance != "" { // service instance name lookup
-		serviceInstanceName = fmt.Sprintf("%s.%s", params.Instance, serviceName)
+		serviceInstanceName = params.ServiceInstanceName()
 		m.Question = []dns.Question{
 			{Name: serviceInstanceName, Qtype: dns.TypeSRV, Qclass: dns.ClassINET},
 			{Name: serviceInstanceName, Qtype: dns.TypeTXT, Qclass: dns.ClassINET},
