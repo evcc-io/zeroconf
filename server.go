@@ -1,6 +1,8 @@
 package zeroconf
 
 import (
+	"bytes"
+	"cmp"
 	"fmt"
 	"log"
 	"math/rand"
@@ -207,9 +209,11 @@ type Server struct {
 	ttl            uint32
 
 	textMu sync.RWMutex // guards service.Text, which SetText replaces while recvLoop reads it
+	nameMu sync.RWMutex // guards the instance name, which probe renames on conflict while recvLoop reads it
 
 	probeName     atomic.Pointer[string] // name being probed, nil once the name is claimed
 	probeConflict chan struct{}
+	probeDefer    chan struct{} // RFC6762 8.2: lost the tie-break against a simultaneous probe
 
 	recentMu sync.Mutex
 	recent   map[recentRecord]time.Time // RFC6762 6: last multicast of a record per interface
@@ -270,6 +274,7 @@ func newServer(ifaces []net.Interface, opts serverOpts) (*Server, error) {
 		ttl:            opts.ttl,
 		shouldShutdown: make(chan struct{}),
 		probeConflict:  make(chan struct{}, 1),
+		probeDefer:     make(chan struct{}, 1),
 	}
 
 	return s, nil
@@ -299,6 +304,8 @@ func (s *Server) SetText(text []string) {
 	s.service.Text = text
 	s.textMu.Unlock()
 	// while probing the name may still change; the announcement after probing carries the text
+	s.nameMu.RLock()
+	defer s.nameMu.RUnlock()
 	if s.probeName.Load() == nil {
 		s.announceText()
 	}
@@ -323,11 +330,13 @@ func (s *Server) Shutdown() {
 	}
 
 	// a name that is still being probed was never announced
+	s.nameMu.RLock()
 	if s.probeName.Load() == nil {
 		if err := s.unregister(); err != nil {
 			log.Printf("failed to unregister: %s", err)
 		}
 	}
+	s.nameMu.RUnlock()
 
 	close(s.shouldShutdown)
 
@@ -389,14 +398,22 @@ func (s *Server) parsePacket(packet []byte, ifIndex int, from net.Addr) error {
 
 // handleQuery is used to handle an incoming query
 func (s *Server) handleQuery(query *dns.Msg, ifIndex int, from net.Addr) error {
+	s.nameMu.RLock()
+	defer s.nameMu.RUnlock()
+
 	// RFC6762 8.1: answer nothing while probing, and treat any response with a record for the name as a conflict
 	if name := s.probeName.Load(); name != nil {
 		if query.Response && (hasName(query.Answer, *name) || hasName(query.Extra, *name)) {
-			select {
-			case s.probeConflict <- struct{}{}:
-			default:
-			}
+			signal(s.probeConflict)
+		} else if !query.Response && s.losesTieBreak(query.Ns, *name) {
+			signal(s.probeDefer)
 		}
+		return nil
+	}
+
+	// RFC6762 9: a response with different records for the claimed name is a conflict
+	if query.Response && s.isConflict(query) {
+		signal(s.probeConflict)
 		return nil
 	}
 
@@ -755,13 +772,19 @@ func (s *Server) probe() {
 			return
 		}
 		if !conflict {
-			break
+			s.probeName.Store(nil)
+			// RFC6762 9: keep defending the claimed name, a later conflict renames as well
+			if !s.announce(timer) {
+				return
+			}
 		}
 
 		name := fmt.Sprintf("%s (%d)", base, n)
 		log.Printf("[INFO] zeroconf: name %q already in use, renaming to %q", s.service.Instance, name)
+		s.nameMu.Lock()
 		s.service.setInstance(name)
 		s.setProbeName()
+		s.nameMu.Unlock()
 
 		// RFC6762 8.1: after 15 conflicts wait at least five seconds before each further probe
 		if conflicts := n - 1; conflicts >= 15 {
@@ -773,8 +796,11 @@ func (s *Server) probe() {
 			}
 		}
 	}
-	s.probeName.Store(nil)
+}
 
+// announce sends the announcements and then waits for a conflict. It reports
+// whether another host claimed the name, and false if the server shut down.
+func (s *Server) announce(timer *time.Timer) bool {
 	// From RFC6762
 	//    The Multicast DNS responder MUST send at least two unsolicited
 	//    responses, one second apart. To provide increased robustness against
@@ -803,10 +829,19 @@ func (s *Server) probe() {
 		timer.Reset(timeout)
 		select {
 		case <-timer.C:
+		case <-s.probeConflict:
+			return true
 		case <-s.shouldShutdown:
-			return
+			return false
 		}
 		timeout *= 2
+	}
+
+	select {
+	case <-s.probeConflict:
+		return true
+	case <-s.shouldShutdown:
+		return false
 	}
 }
 
@@ -814,16 +849,47 @@ func (s *Server) probe() {
 // whether another host answered for the name, and false if the server shut down.
 func (s *Server) sendProbes(timer *time.Timer) (bool, bool) {
 	// discard a conflict reported for the previous name
-	select {
-	case <-s.probeConflict:
-	default:
-	}
+	drain(s.probeConflict)
+	drain(s.probeDefer)
 
 	// RFC6762 8.1: probes ask for ANY and carry the proposed records in the authority section
 	q := new(dns.Msg)
 	q.SetQuestion(s.service.ServiceInstanceName(), dns.TypeANY)
 	q.RecursionDesired = false
 
+	q.Ns = s.probeRecords()
+
+	for i := 0; i < 3; i++ {
+		if err := s.multicastResponse(q, 0); err != nil {
+			log.Println("[ERR] zeroconf: failed to send probe:", err.Error())
+		}
+		timer.Reset(250 * time.Millisecond)
+		select {
+		case <-timer.C:
+		case <-s.shouldShutdown:
+			return false, false
+		}
+		select {
+		case <-s.probeConflict:
+			return true, true
+		case <-s.probeDefer:
+			// RFC6762 8.2: defer to the winner, wait one second and probe again
+			timer.Reset(time.Second)
+			select {
+			case <-timer.C:
+			case <-s.shouldShutdown:
+				return false, false
+			}
+			drain(s.probeDefer)
+			i = -1
+		default:
+		}
+	}
+	return false, true
+}
+
+// probeRecords returns the proposed records of the instance name.
+func (s *Server) probeRecords() []dns.RR {
 	srv := &dns.SRV{
 		Hdr: dns.RR_Header{
 			Name:   s.service.ServiceInstanceName(),
@@ -845,25 +911,82 @@ func (s *Server) sendProbes(timer *time.Timer) (bool, bool) {
 		},
 		Txt: s.text(),
 	}
-	q.Ns = []dns.RR{srv, txt}
+	return []dns.RR{srv, txt}
+}
 
-	for i := 0; i < 3; i++ {
-		if err := s.multicastResponse(q, 0); err != nil {
-			log.Println("[ERR] zeroconf: failed to send probe:", err.Error())
-		}
-		timer.Reset(250 * time.Millisecond)
-		select {
-		case <-timer.C:
-		case <-s.shouldShutdown:
-			return false, false
-		}
-		select {
-		case <-s.probeConflict:
-			return true, true
-		default:
+// losesTieBreak reports whether the authority records of a simultaneous probe for
+// name are lexicographically later than the proposed records (RFC6762 8.2).
+func (s *Server) losesTieBreak(ns []dns.RR, name string) bool {
+	var theirs []dns.RR
+	for _, rr := range ns {
+		if strings.EqualFold(rr.Header().Name, name) {
+			theirs = append(theirs, rr)
 		}
 	}
-	return false, true
+	if len(theirs) == 0 {
+		return false
+	}
+	ours := s.probeRecords()
+	slices.SortFunc(ours, compareRecords)
+	slices.SortFunc(theirs, compareRecords)
+	return slices.CompareFunc(ours, theirs, compareRecords) < 0
+}
+
+// isConflict reports whether a response carries a unique record of the claimed
+// instance name with different data (RFC6762 9).
+func (s *Server) isConflict(resp *dns.Msg) bool {
+	name := canonicalName(s.service.ServiceInstanceName())
+	ours := s.probeRecords()
+	for _, rr := range slices.Concat(resp.Answer, resp.Extra) {
+		// goodbye records release a name rather than claim it
+		if hdr := rr.Header(); hdr.Ttl == 0 || !strings.EqualFold(hdr.Name, name) {
+			continue
+		}
+		for _, our := range ours {
+			if our.Header().Rrtype == rr.Header().Rrtype && compareRecords(our, rr) != 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// compareRecords orders records by class, type and raw rdata (RFC6762 8.2).
+func compareRecords(a, b dns.RR) int {
+	ha, hb := a.Header(), b.Header()
+	if c := cmp.Compare(ha.Class&^qClassCacheFlush, hb.Class&^qClassCacheFlush); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(ha.Rrtype, hb.Rrtype); c != 0 {
+		return c
+	}
+	return bytes.Compare(rdata(a), rdata(b))
+}
+
+// rdata returns the uncompressed wire format of the record data.
+func rdata(rr dns.RR) []byte {
+	buf := make([]byte, dns.Len(rr))
+	off, err := dns.PackRR(rr, buf, 0, nil, false)
+	if err != nil {
+		return nil
+	}
+	return buf[off-int(rr.Header().Rdlength) : off]
+}
+
+// signal notifies ch without blocking.
+func signal(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+// drain discards a pending notification of ch.
+func drain(ch chan struct{}) {
+	select {
+	case <-ch:
+	default:
+	}
 }
 
 // setProbeName marks the current instance name as being probed.

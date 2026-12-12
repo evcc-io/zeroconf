@@ -1468,3 +1468,188 @@ func TestServer_Shutdown_NoDelayedResponseAfterGoodbye(t *testing.T) {
 		t.Errorf("expected no response after the goodbye, got %d writes", sent)
 	}
 }
+
+// probingServer starts probe() on a mock connection and returns every message the server sends.
+func probingServer(t *testing.T) (*Server, func() *dns.Msg) {
+	mockIPv4 := mocks.NewMockPacketConn(t)
+
+	sent := make(chan *dns.Msg, 64)
+	mockIPv4.EXPECT().WriteTo(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+		func(b []byte, ifIndex int, dst net.Addr) (int, error) {
+			msg := new(dns.Msg)
+			if err := msg.Unpack(b); err == nil {
+				sent <- msg
+			}
+			return len(b), nil
+		}).Maybe()
+
+	s := testServer(mockIPv4, nil, []net.Interface{{Index: 1, Name: "eth0"}})
+	s.probeConflict = make(chan struct{}, 1)
+	s.probeDefer = make(chan struct{}, 1)
+	s.service = newServiceEntry("myservice", "_http._tcp", "local")
+	s.service.Port = 8080
+	s.service.HostName = "myhost.local."
+
+	s.setProbeName()
+	s.refCount.Add(1)
+	go s.probe()
+	t.Cleanup(func() {
+		close(s.shouldShutdown)
+		s.refCount.Wait()
+	})
+
+	return s, func() *dns.Msg {
+		select {
+		case msg := <-sent:
+			return msg
+		case <-time.After(5 * time.Second):
+			t.Fatal("timeout waiting for message")
+			return nil
+		}
+	}
+}
+
+func otherSRV(port uint16, ttl uint32) *dns.SRV {
+	return &dns.SRV{
+		Hdr:    dns.RR_Header{Name: "myservice._http._tcp.local.", Rrtype: dns.TypeSRV, Class: dns.ClassINET, Ttl: ttl},
+		Port:   port,
+		Target: "myhost.local.",
+	}
+}
+
+// withSRV replaces the SRV port of a probe's records.
+func withSRV(rrs []dns.RR, port uint16) []dns.RR {
+	for _, rr := range rrs {
+		if srv, ok := rr.(*dns.SRV); ok {
+			srv.Port = port
+		}
+	}
+	return rrs
+}
+
+// TestServer_LosesTieBreak verifies the RFC6762 8.2 lexicographic comparison of simultaneous probes.
+func TestServer_LosesTieBreak(t *testing.T) {
+	s := testServer(nil, nil, nil)
+	s.service = newServiceEntry("myservice", "_http._tcp", "local")
+	s.service.Port = 8080
+	s.service.HostName = "myhost.local."
+	name := canonicalName(s.service.ServiceInstanceName())
+
+	tests := []struct {
+		desc string
+		ns   []dns.RR
+		lose bool
+	}{
+		{"later port wins", withSRV(s.probeRecords(), 9090), true},
+		{"earlier port loses", withSRV(s.probeRecords(), 80), false},
+		{"own probe is no conflict", s.probeRecords(), false},
+		{"more records win", append(s.probeRecords(), &dns.NSEC{
+			Hdr:        dns.RR_Header{Name: name, Rrtype: dns.TypeNSEC, Class: dns.ClassINET, Ttl: 120},
+			NextDomain: name,
+		}), true},
+		{"other name is ignored", []dns.RR{&dns.SRV{
+			Hdr:  dns.RR_Header{Name: "other._http._tcp.local.", Rrtype: dns.TypeSRV, Class: dns.ClassINET, Ttl: 120},
+			Port: 9090, Target: "myhost.local.",
+		}}, false},
+	}
+	for _, tc := range tests {
+		if got := s.losesTieBreak(tc.ns, name); got != tc.lose {
+			t.Errorf("%s: expected %v, got %v", tc.desc, tc.lose, got)
+		}
+	}
+}
+
+// TestServer_Probe_DefersOnLostTieBreak verifies that a lost tie-break waits one second and probes the same name again.
+func TestServer_Probe_DefersOnLostTieBreak(t *testing.T) {
+	s, next := probingServer(t)
+
+	first := next()
+	if first.Response {
+		t.Fatalf("expected probe, got %v", first)
+	}
+
+	// another host probes for the same name with lexicographically later records
+	probe := new(dns.Msg)
+	probe.SetQuestion("myservice._http._tcp.local.", dns.TypeANY)
+	probe.Ns = withSRV(s.probeRecords(), 9090)
+	_ = s.handleQuery(probe, 1, &net.UDPAddr{IP: net.ParseIP("192.168.1.50"), Port: 5353})
+
+	var deferred bool
+	last := time.Now()
+	for probes := 1; ; probes++ {
+		msg := next()
+		if msg.Response {
+			if !deferred || probes < 4 {
+				t.Fatalf("announced after %d probes without deferring", probes)
+			}
+			return
+		}
+		if q := msg.Question[0]; q.Name != "myservice._http._tcp.local." {
+			t.Fatalf("expected same name, got %v", q)
+		}
+		if time.Since(last) >= 900*time.Millisecond {
+			deferred = true
+		}
+		last = time.Now()
+	}
+}
+
+// TestServer_HandleQuery_ConflictAfterProbing verifies RFC6762 9 conflict detection for a claimed name.
+func TestServer_HandleQuery_ConflictAfterProbing(t *testing.T) {
+	s := testServer(nil, nil, nil)
+	s.probeConflict = make(chan struct{}, 1)
+	s.service = newServiceEntry("myservice", "_http._tcp", "local")
+	s.service.Port = 8080
+	s.service.HostName = "myhost.local."
+
+	tests := []struct {
+		desc     string
+		rr       dns.RR
+		conflict bool
+	}{
+		{"different data", otherSRV(9090, 120), true},
+		{"identical data", s.probeRecords()[0], false},
+		{"goodbye", otherSRV(9090, 0), false},
+	}
+	for _, tc := range tests {
+		resp := new(dns.Msg)
+		resp.Response = true
+		resp.Answer = []dns.RR{tc.rr}
+		_ = s.handleQuery(resp, 1, &net.UDPAddr{IP: net.ParseIP("192.168.1.50"), Port: 5353})
+
+		select {
+		case <-s.probeConflict:
+			if !tc.conflict {
+				t.Errorf("%s: unexpected conflict", tc.desc)
+			}
+		default:
+			if tc.conflict {
+				t.Errorf("%s: expected conflict", tc.desc)
+			}
+		}
+	}
+}
+
+// TestServer_Probe_RenamesOnConflictAfterProbing verifies that a conflict after announcing renames and probes again.
+func TestServer_Probe_RenamesOnConflictAfterProbing(t *testing.T) {
+	s, next := probingServer(t)
+
+	for !next().Response {
+	}
+
+	resp := new(dns.Msg)
+	resp.Response = true
+	resp.Answer = []dns.RR{otherSRV(9090, 120)}
+	_ = s.handleQuery(resp, 1, &net.UDPAddr{IP: net.ParseIP("192.168.1.50"), Port: 5353})
+
+	for {
+		msg := next()
+		if msg.Response {
+			continue
+		}
+		if q := msg.Question[0]; q.Name != `myservice\ \(2\)._http._tcp.local.` {
+			t.Fatalf("expected renamed probe, got %v", q)
+		}
+		return
+	}
+}
