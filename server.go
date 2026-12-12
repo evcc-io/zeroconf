@@ -382,6 +382,9 @@ func (s *Server) handleQuery(query *dns.Msg, ifIndex int, from net.Addr) error {
 				err = e
 			}
 		} else if isUnicastQuestion(q) {
+			if !isOnLink(from, ifIndex) {
+				continue
+			}
 			// Send unicast
 			if e := s.unicastResponse(&resp, ifIndex, from); e != nil {
 				err = e
