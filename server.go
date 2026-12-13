@@ -63,6 +63,7 @@ func TTL(ttl uint32) ServerOption {
 // The server only opens the multicast socket of a selected family, and
 // Register only announces interface addresses of a selected family.
 // Addresses passed to RegisterProxy are announced as given.
+// A value that selects neither family makes registration fail.
 func WithIPFamily(t IPType) ServerOption {
 	return func(o *serverOpts) {
 		o.ipFamily = t

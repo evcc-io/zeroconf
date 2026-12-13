@@ -223,6 +223,36 @@ func TestIPType_Filter(t *testing.T) {
 	}
 }
 
+// TestServer_AppendAddrs_IPFamily verifies that the per-interface address fallback
+// (service without addresses) only yields records of the selected family
+func TestServer_AppendAddrs_IPFamily(t *testing.T) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, family := range []IPType{IPv4, IPv6} {
+		s := &Server{
+			service:  newServiceEntry("myservice", "_http._tcp", "local"),
+			ipFamily: family,
+		}
+		for _, iface := range ifaces {
+			for _, rr := range s.appendAddrs(nil, 120, iface.Index, false) {
+				switch rr.(type) {
+				case *dns.A:
+					if family == IPv6 {
+						t.Errorf("family IPv6: unexpected A record on %s: %v", iface.Name, rr)
+					}
+				case *dns.AAAA:
+					if family == IPv4 {
+						t.Errorf("family IPv4: unexpected AAAA record on %s: %v", iface.Name, rr)
+					}
+				}
+			}
+		}
+	}
+}
+
 // TestRegister_IPFamily verifies that Register announces only addresses of the selected family
 func TestRegister_IPFamily(t *testing.T) {
 	for _, family := range []IPType{IPv4, IPv6} {
