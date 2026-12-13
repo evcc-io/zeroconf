@@ -163,6 +163,100 @@ func TestServer_NewServer_IPv4ErrorAndIPv6Error(t *testing.T) {
 	}
 }
 
+func TestServer_NewServer_IPFamily(t *testing.T) {
+	ifaces := []net.Interface{{Index: 1, Name: "eth0"}}
+
+	t.Run("IPv4 only", func(t *testing.T) {
+		mockFactory := mocks.NewMockConnectionFactory(t)
+		mockIPv4 := mocks.NewMockPacketConn(t)
+		mockFactory.EXPECT().CreateIPv4Conn(ifaces).Return(mockIPv4, nil).Once()
+
+		s, err := newServer(ifaces, applyServerOpts(WithServerConnFactory(mockFactory), WithIPFamily(IPv4)))
+		if err != nil {
+			t.Fatalf("newServer failed: %v", err)
+		}
+		if s.ipv4conn != mockIPv4 || s.ipv6conn != nil {
+			t.Fatalf("expected only the IPv4 connection, got %v and %v", s.ipv4conn, s.ipv6conn)
+		}
+	})
+
+	t.Run("IPv6 only", func(t *testing.T) {
+		mockFactory := mocks.NewMockConnectionFactory(t)
+		mockIPv6 := mocks.NewMockPacketConn(t)
+		mockFactory.EXPECT().CreateIPv6Conn(ifaces).Return(mockIPv6, nil).Once()
+
+		s, err := newServer(ifaces, applyServerOpts(WithServerConnFactory(mockFactory), WithIPFamily(IPv6)))
+		if err != nil {
+			t.Fatalf("newServer failed: %v", err)
+		}
+		if s.ipv4conn != nil || s.ipv6conn != mockIPv6 {
+			t.Fatalf("expected only the IPv6 connection, got %v and %v", s.ipv4conn, s.ipv6conn)
+		}
+	})
+
+	t.Run("selected family unavailable", func(t *testing.T) {
+		mockFactory := mocks.NewMockConnectionFactory(t)
+		mockFactory.EXPECT().CreateIPv6Conn(ifaces).Return(nil, errors.New("IPv6 unavailable")).Once()
+
+		if _, err := newServer(ifaces, applyServerOpts(WithServerConnFactory(mockFactory), WithIPFamily(IPv6))); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+}
+
+func TestIPType_Filter(t *testing.T) {
+	v4 := []net.IP{net.ParseIP("192.168.1.100")}
+	v6 := []net.IP{net.ParseIP("fe80::1")}
+
+	for _, tc := range []struct {
+		family       IPType
+		want4, want6 int
+	}{
+		{IPv4AndIPv6, 1, 1},
+		{IPv4, 1, 0},
+		{IPv6, 0, 1},
+	} {
+		got4, got6 := tc.family.filter(v4, v6)
+		if len(got4) != tc.want4 || len(got6) != tc.want6 {
+			t.Errorf("family %d: got %d IPv4 and %d IPv6 addresses, want %d and %d", tc.family, len(got4), len(got6), tc.want4, tc.want6)
+		}
+	}
+}
+
+// TestRegister_IPFamily verifies that Register announces only addresses of the selected family
+func TestRegister_IPFamily(t *testing.T) {
+	for _, family := range []IPType{IPv4, IPv6} {
+		mockConn := mocks.NewMockPacketConn(t)
+		mockConn.EXPECT().ReadFrom(mock.Anything).RunAndReturn(func(b []byte) (int, int, net.Addr, error) {
+			time.Sleep(50 * time.Millisecond)
+			return 0, 0, nil, errors.New("shutdown")
+		}).Maybe()
+		mockConn.EXPECT().WriteTo(mock.Anything, mock.Anything, mock.Anything).Return(0, nil).Maybe()
+		mockConn.EXPECT().Close().Return(nil).Maybe()
+
+		factory := mocks.NewMockConnectionFactory(t)
+		factory.EXPECT().CreateIPv4Conn(mock.Anything).Return(mockConn, nil).Maybe()
+		factory.EXPECT().CreateIPv6Conn(mock.Anything).Return(mockConn, nil).Maybe()
+
+		server, err := Register("myservice", "_http._tcp", "local", 8080, nil, nil, WithServerConnFactory(factory), WithIPFamily(family))
+		if err != nil {
+			// the host has no address of this family
+			if err.Error() != "could not determine host IP addresses" {
+				t.Fatalf("family %d: Register failed: %v", family, err)
+			}
+			continue
+		}
+
+		if family == IPv4 && len(server.service.AddrIPv6) != 0 {
+			t.Errorf("expected no IPv6 addresses, got %v", server.service.AddrIPv6)
+		}
+		if family == IPv6 && len(server.service.AddrIPv4) != 0 {
+			t.Errorf("expected no IPv4 addresses, got %v", server.service.AddrIPv4)
+		}
+		server.Shutdown()
+	}
+}
+
 // TestServer_InterfaceDisconnect_StopsSendingToFailedInterface verifies that when
 // a network interface disconnects during multicast response, the server stops
 // attempting to send to that interface. This is the server-side fix for the
