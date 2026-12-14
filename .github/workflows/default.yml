@@ -78,9 +78,7 @@ jobs:
           go-version-file: go.mod
 
       - name: Fuzz
-        env:
-          TARGET: ${{ matrix.target }}
-        run: go test -run='^$' -fuzz="^${TARGET}\$" -fuzztime=30s .
+        run: go test -run='^$' -fuzz='^${{ matrix.target }}$' -fuzztime=30s .
 
   lint:
     name: Lint
