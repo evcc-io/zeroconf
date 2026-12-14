@@ -30,6 +30,7 @@ var defaultTTL uint32 = 3200
 
 type serverOpts struct {
 	ttl         uint32
+	ipFamily    IPType
 	connFactory api.ConnectionFactory
 	provider    api.InterfaceProvider
 }
@@ -37,7 +38,8 @@ type serverOpts struct {
 func applyServerOpts(options ...ServerOption) serverOpts {
 	// Apply default configuration and load supplied options.
 	var conf = serverOpts{
-		ttl: defaultTTL,
+		ttl:      defaultTTL,
+		ipFamily: IPv4AndIPv6,
 	}
 	for _, o := range options {
 		if o != nil {
@@ -54,6 +56,17 @@ type ServerOption func(*serverOpts)
 func TTL(ttl uint32) ServerOption {
 	return func(o *serverOpts) {
 		o.ttl = ttl
+	}
+}
+
+// WithIPFamily selects the IP stack (IPv4, IPv6, or both) the server uses.
+// The server only opens the multicast socket of a selected family, and
+// Register only announces interface addresses of a selected family.
+// Addresses passed to RegisterProxy are announced as given.
+// A value that selects neither family makes registration fail.
+func WithIPFamily(t IPType) ServerOption {
+	return func(o *serverOpts) {
+		o.ipFamily = t
 	}
 }
 
@@ -107,8 +120,10 @@ func Register(instance, service, domain string, port int, text []string, ifaces 
 		ifaces = NewInterfaceProvider().MulticastInterfaces()
 	}
 
+	conf := applyServerOpts(opts...)
+
 	for _, iface := range ifaces {
-		v4, v6 := addrsForInterface(&iface)
+		v4, v6 := conf.ipFamily.filter(addrsForInterface(&iface))
 		entry.AddrIPv4 = append(entry.AddrIPv4, v4...)
 		entry.AddrIPv6 = append(entry.AddrIPv6, v6...)
 	}
@@ -117,7 +132,7 @@ func Register(instance, service, domain string, port int, text []string, ifaces 
 		return nil, fmt.Errorf("could not determine host IP addresses")
 	}
 
-	s, err := newServer(ifaces, applyServerOpts(opts...))
+	s, err := newServer(ifaces, conf)
 	if err != nil {
 		return nil, err
 	}
@@ -210,6 +225,7 @@ type Server struct {
 	refCount       sync.WaitGroup
 	isShutdown     bool
 	ttl            uint32
+	ipFamily       IPType
 
 	textMu sync.RWMutex // guards service.Text, which SetText replaces while recvLoop reads it
 	nameMu sync.RWMutex // guards the instance name, which probe renames on conflict while recvLoop reads it
@@ -255,15 +271,22 @@ func newServer(ifaces []net.Interface, opts serverOpts) (*Server, error) {
 	ipv4Mgr := NewInterfaceManager(ifaces, requested)
 	ipv6Mgr := NewInterfaceManager(ifaces, requested)
 
-	ipv4conn, err4 := factory.CreateIPv4Conn(ifaces)
-	if err4 != nil {
-		log.Printf("[zeroconf] no suitable IPv4 interface: %s", err4.Error())
+	var ipv4conn, ipv6conn api.PacketConn
+	if opts.ipFamily&IPv4 != 0 {
+		var err error
+		if ipv4conn, err = factory.CreateIPv4Conn(ifaces); err != nil {
+			log.Printf("[zeroconf] no suitable IPv4 interface: %s", err.Error())
+			ipv4conn = nil
+		}
 	}
-	ipv6conn, err6 := factory.CreateIPv6Conn(ifaces)
-	if err6 != nil {
-		log.Printf("[zeroconf] no suitable IPv6 interface: %s", err6.Error())
+	if opts.ipFamily&IPv6 != 0 {
+		var err error
+		if ipv6conn, err = factory.CreateIPv6Conn(ifaces); err != nil {
+			log.Printf("[zeroconf] no suitable IPv6 interface: %s", err.Error())
+			ipv6conn = nil
+		}
 	}
-	if err4 != nil && err6 != nil {
+	if ipv4conn == nil && ipv6conn == nil {
 		// No supported interface left.
 		return nil, fmt.Errorf("no supported interface")
 	}
@@ -275,6 +298,7 @@ func newServer(ifaces []net.Interface, opts serverOpts) (*Server, error) {
 		ipv6Mgr:        ipv6Mgr,
 		provider:       provider,
 		ttl:            opts.ttl,
+		ipFamily:       opts.ipFamily,
 		shouldShutdown: make(chan struct{}),
 		probeConflict:  make(chan struct{}, 1),
 		probeDefer:     make(chan struct{}, 1),
@@ -1059,7 +1083,7 @@ func (s *Server) appendAddrs(list []dns.RR, ttl uint32, ifIndex int, flushCache 
 	if len(v4) == 0 && len(v6) == 0 {
 		iface, _ := net.InterfaceByIndex(ifIndex)
 		if iface != nil {
-			a4, a6 := addrsForInterface(iface)
+			a4, a6 := s.ipFamily.filter(addrsForInterface(iface))
 			v4 = append(v4, a4...)
 			v6 = append(v6, a6...)
 		}
@@ -1099,6 +1123,17 @@ func (s *Server) appendAddrs(list []dns.RR, ttl uint32, ifIndex int, flushCache 
 		list = append(list, aaaa)
 	}
 	return list
+}
+
+// filter drops the addresses of the families t does not select.
+func (t IPType) filter(v4, v6 []net.IP) ([]net.IP, []net.IP) {
+	if t&IPv4 == 0 {
+		v4 = nil
+	}
+	if t&IPv6 == 0 {
+		v6 = nil
+	}
+	return v4, v6
 }
 
 func addrsForInterface(iface *net.Interface) ([]net.IP, []net.IP) {

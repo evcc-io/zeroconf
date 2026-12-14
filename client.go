@@ -14,8 +14,8 @@ import (
 	"github.com/miekg/dns"
 )
 
-// IPType specifies the IP traffic the client listens for.
-// This does not guarantee that only mDNS entries of this sepcific
+// IPType specifies the IP traffic the client listens for and the server uses.
+// For the client, this does not guarantee that only mDNS entries of this sepcific
 // type passes. E.g. typical mDNS packets distributed via IPv4, often contain
 // both DNS A and AAAA entries.
 type IPType uint8
