@@ -437,7 +437,11 @@ func (s *Server) handleQuery(query *dns.Msg, ifIndex int, from net.Addr) error {
 		signal(s.probeConflict)
 		return nil
 	}
-	if name != nil && !query.Response && s.losesTieBreak(query.Ns, *name) && fromPeer() {
+	// RFC6762 6: questions in a response are ignored
+	if query.Response {
+		return nil
+	}
+	if name != nil && s.losesTieBreak(query.Ns, *name) && fromPeer() {
 		signal(s.probeDefer)
 	}
 
