@@ -55,10 +55,32 @@ jobs:
       - name: Test
         run: go test -race -v ./...
 
+  # one job per target, so fuzzing runs next to the tests instead of after them
+  fuzz:
+    name: Fuzz
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [FuzzServerParsePacket, FuzzClientParseEntries]
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+
       - name: Fuzz
-        run: |
-          go test -run='^$' -fuzz='^FuzzServerParsePacket$' -fuzztime=30s .
-          go test -run='^$' -fuzz='^FuzzClientParseEntries$' -fuzztime=30s .
+        env:
+          TARGET: ${{ matrix.target }}
+        run: go test -run='^$' -fuzz="^${TARGET}\$" -fuzztime=30s .
 
   lint:
     name: Lint
